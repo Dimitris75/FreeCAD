@@ -28,6 +28,8 @@ from PySide.QtCore import QT_TRANSLATE_NOOP
 import Path
 import Path.Base.Gui.Util as PathGuiUtil
 import Path.Op.Gui.Base as PathOpGui
+import Path.Op.Gui.BoundaryPreview as BoundaryPreview
+import Path.Op.Gui.FeatureListPage as FeatureListPage
 import Path.Op.PlanarSurface as PathPlanarSurface
 
 __title__ = "CAM Planar Surface Operation UI"
@@ -40,14 +42,108 @@ translate = FreeCAD.Qt.translate
 Path.Log.setLevel(Path.Log.Level.INFO, Path.Log.thisModule())
 
 
+# Properties that change the boundary preview: a change redraws it
+PREVIEW_PROPERTIES = (
+    "Base",
+    "AvoidGeometry",
+    "FillHoleFaces",
+    "Strategy",
+    "BoundBox",
+    "BoundaryAdjustment",
+    "AvoidGeometryOverlap",
+    "HandleMultipleFeatures",
+    "BoundaryOutline",
+    "LinearDeflection",
+    "OptimizeMeshConversion",
+    "ToolController",
+    "Workplane",
+    "SafeHeight",
+    "SampleInterval",
+)
+
+
+# Widgets handled generically (see _readWidget / _writeWidget): (widget, property)
+EXTRA_FIELDS = (
+    ("cutMode", "CutMode"),
+    ("waterlineOrder", "WaterlineOrder"),
+    # -- Advanced --
+    ("leadInOut", "LeadInOut"),
+    ("leadFeed", "LeadFeed"),
+    ("leadLiftDistance", "LeadLiftDistance"),
+    ("finishSteepWalls", "FinishSteepWalls"),
+    ("steepMaxDraftAngle", "SteepMaxDraftAngle"),
+    ("steepMinDraftAngle", "SteepMinDraftAngle"),
+    ("steepStepDown", "SteepStepDown"),
+    ("steepOrder", "SteepOrder"),
+    ("finishFillets", "FinishFillets"),
+    ("filletMaxRadius", "FilletMaxRadius"),
+    ("filletIncludeConcave", "FilletIncludeConcave"),
+    ("filletStepOver", "FilletStepOver"),
+    ("filletEdgeTrim", "FilletEdgeTrim"),
+    ("volumetricFeedPercent", "VolumetricFeedPercent"),
+)
+
+# Remembers whether the Advanced section was left open
+ADVANCED_PARAM = "PlanarSurfaceAdvancedOpen"
+
+
+def _camParams():
+    return FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Mod/CAM")
+
+
+class TaskPanelBaseGeometryPage(FeatureListPage.FeatureListBaseGeometryPage):
+    """Base Geometry page with the Avoid Geometry (every strategy) and Fill
+    Holes (Z-Level Hybrid) lists beside Base (see Path.Op.Gui.FeatureListPage)."""
+
+    FEATURE_LISTS = (
+        FeatureListPage.FeatureList(
+            prop="AvoidGeometry",
+            title=QT_TRANSLATE_NOOP("CAM_PlanarSurface", "Avoid Geometry"),
+            hint=QT_TRANSLATE_NOOP(
+                "CAM_PlanarSurface",
+                "Faces, or closed loops of edges, the tool must not cut. "
+                "The area to machine is set on the Base Geometry sub-tab.",
+            ),
+            accepted=("Face", "Edge"),
+            context="CAM_PlanarSurface",
+        ),
+        FeatureListPage.FeatureList(
+            prop="FillHoleFaces",
+            title=QT_TRANSLATE_NOOP("CAM_PlanarSurface", "Fill Holes"),
+            hint=QT_TRANSLATE_NOOP(
+                "CAM_PlanarSurface",
+                "Wall faces of holes to fill. Filled holes are capped so the tool does not enter them.",
+            ),
+            accepted=("Face",),
+            visible=lambda obj: getattr(obj, "Strategy", "") in ("ZLevelHybrid", "SurfaceScan"),
+            context="CAM_PlanarSurface",
+        ),
+    )
+    VISIBILITY_PROPERTIES = ("Strategy",)
+
+
 class TaskPanelOpPage(PathOpGui.TaskPanelPage):
     """Page controller class for the Surface operation."""
+
+    def taskPanelBaseGeometryPage(self, obj, features):
+        """taskPanelBaseGeometryPage(obj, features) ... Base Geometry page with the
+        per-strategy face lists (Avoid / Fill Holes) as extra sub-tabs."""
+        return TaskPanelBaseGeometryPage(obj, features)
 
     def initPage(self, obj):
         """initPage(obj) ... initialize the task panel page"""
         self.setTitle("Planar Surface - " + obj.Label)
+        self.form.advancedToggle.setChecked(_camParams().GetBool(ADVANCED_PARAM, False))
         self.updateVisibility()
         self.form.accuracySlider.setPageStep(1)
+
+        # Boundary preview (see Path.Op.Gui.BoundaryPreview)
+        self.boundaryPreview = BoundaryPreview.BoundaryPreviewController(
+            obj,
+            self.form.showBoundaryPreview,
+            properties=PREVIEW_PROPERTIES,
+            status=self.form.boundaryPreviewStatus,
+        )
 
     def getToolTipList(self):
         """getToolTipList() ... Collect list of tuples (widget_name: str, property_name: str)"""
@@ -61,17 +157,16 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         tuples.append(("minSampleInterval", "MinSampleInterval"))
         tuples.append(("boundBoxSelect", "BoundBox"))
         tuples.append(("boundaryAdjustment", "BoundaryAdjustment"))
+        tuples.append(("boundaryOutline", "BoundaryOutline"))
         tuples.append(("stockToLeave", "StockToLeave"))
         tuples.append(("depthOffset", "DepthOffset"))
-        tuples.append(("avoidLastX_Faces", "AvoidLastX_Faces"))
-        tuples.append(("avoidFacesOverlap", "AvoidFacesOverlap"))
+        tuples.append(("avoidGeometryOverlap", "AvoidGeometryOverlap"))
         tuples.append(("stepOver", "StepOver"))
         tuples.append(("profileEdges", "ProfileEdges"))
         tuples.append(("cutPatternAngle", "CutPatternAngle"))
         tuples.append(("cutPatternReversed", "CutPatternReversed"))
         tuples.append(("clearPlanarOnly", "ClearPlanarOnly"))
         tuples.append(("ignoreOuter", "IgnoreOuter"))
-        tuples.append(("fillSelectedHoles", "FillSelectedHoles"))
         tuples.append(("useStartPoint", "UseStartPoint"))
         tuples.append(("keepToolDown", "KeepToolDown"))
         tuples.append(("optimizeEnabled", "OptimizeLinearPaths"))
@@ -82,6 +177,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         tuples.append(("helixMaxDiameter", "HelixMaxDiameterPercent"))
         tuples.append(("forceInsideOut", "ForceInsideOut"))
         tuples.append(("finishingProfile", "FinishingProfile"))
+        tuples.extend(EXTRA_FIELDS)
         return tuples
 
     def getForm(self):
@@ -95,6 +191,9 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
             ("cutPatternZLevel", "CutPatternZLevel"),
             ("profileEdges", "ProfileEdges"),
             ("adaptivePatternAccuracy", "AdaptiveAccuracy"),
+            ("cutMode", "CutMode"),
+            ("waterlineOrder", "WaterlineOrder"),
+            ("steepOrder", "SteepOrder"),
         ]
         enumTups = PathPlanarSurface.ObjectSurface.propertyEnumerations(dataType="raw")
         PathGuiUtil.populateCombobox(form, enumTups, comboToPropertyMap)
@@ -127,11 +226,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         PathGuiUtil.updateInputField(obj, "BoundaryAdjustment", self.form.boundaryAdjustment)
         PathGuiUtil.updateInputField(obj, "StockToLeave", self.form.stockToLeave)
         PathGuiUtil.updateInputField(obj, "DepthOffset", self.form.depthOffset)
-
-        if obj.AvoidLastX_Faces != self.form.avoidLastX_Faces.value():
-            obj.AvoidLastX_Faces = self.form.avoidLastX_Faces.value()
-
-        PathGuiUtil.updateInputField(obj, "AvoidFacesOverlap", self.form.avoidFacesOverlap)
+        PathGuiUtil.updateInputField(obj, "AvoidGeometryOverlap", self.form.avoidGeometryOverlap)
 
         # -- Clearing Options --
         if obj.StepOver != self.form.stepOver.value():
@@ -150,8 +245,8 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         if obj.IgnoreOuter != self.form.ignoreOuter.isChecked():
             obj.IgnoreOuter = self.form.ignoreOuter.isChecked()
 
-        if obj.FillSelectedHoles != self.form.fillSelectedHoles.isChecked():
-            obj.FillSelectedHoles = self.form.fillSelectedHoles.isChecked()
+        if obj.BoundaryOutline != self.form.boundaryOutline.isChecked():
+            obj.BoundaryOutline = self.form.boundaryOutline.isChecked()
 
         if obj.UseStartPoint != self.form.useStartPoint.isChecked():
             obj.UseStartPoint = self.form.useStartPoint.isChecked()
@@ -179,6 +274,36 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
 
         if obj.FinishingProfile != self.form.finishingProfile.isChecked():
             obj.FinishingProfile = self.form.finishingProfile.isChecked()
+
+        # -- Cut mode, Waterline order and Advanced --
+        for name, prop in EXTRA_FIELDS:
+            self._readWidget(obj, getattr(self.form, name), prop)
+
+    def _readWidget(self, obj, widget, prop):
+        """Transfers one widget's value to obj.prop (combo, check box, spin box or input field)."""
+        if widget.inherits("QComboBox"):
+            value = str(widget.currentData())
+        elif widget.inherits("QCheckBox"):
+            value = widget.isChecked()
+        elif widget.inherits("QSpinBox"):
+            value = widget.value()
+        else:
+            PathGuiUtil.updateInputField(obj, prop, widget)
+            return
+        if getattr(obj, prop) != value:
+            setattr(obj, prop, value)
+
+    def _writeWidget(self, obj, widget, prop):
+        """Transfers obj.prop to one widget (see _readWidget)."""
+        value = getattr(obj, prop)
+        if widget.inherits("QComboBox"):
+            self.selectInComboBox(value, widget)
+        elif widget.inherits("QCheckBox"):
+            widget.setChecked(bool(value))
+        elif widget.inherits("QSpinBox"):
+            widget.setValue(int(value))
+        else:
+            widget.setText(value.UserString)
 
     def setFields(self, obj):
         """setFields(obj) ... transfers obj's property values to UI"""
@@ -213,14 +338,11 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         self.form.stockToLeave.setText(
             FreeCAD.Units.Quantity(obj.StockToLeave.Value, FreeCAD.Units.Length).UserString
         )
-        self.form.avoidLastX_Faces.setValue(obj.AvoidLastX_Faces)
-
-        self.form.avoidFacesOverlap.setText(
-            FreeCAD.Units.Quantity(obj.AvoidFacesOverlap.Value, FreeCAD.Units.Length).UserString
-        )
-
         self.form.depthOffset.setText(
             FreeCAD.Units.Quantity(obj.DepthOffset.Value, FreeCAD.Units.Length).UserString
+        )
+        self.form.avoidGeometryOverlap.setText(
+            FreeCAD.Units.Quantity(obj.AvoidGeometryOverlap.Value, FreeCAD.Units.Length).UserString
         )
 
         # -- Clearing Options --
@@ -246,10 +368,10 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         else:
             self.form.ignoreOuter.setCheckState(QtCore.Qt.Unchecked)
 
-        if obj.FillSelectedHoles:
-            self.form.fillSelectedHoles.setCheckState(QtCore.Qt.Checked)
+        if obj.BoundaryOutline:
+            self.form.boundaryOutline.setCheckState(QtCore.Qt.Checked)
         else:
-            self.form.fillSelectedHoles.setCheckState(QtCore.Qt.Unchecked)
+            self.form.boundaryOutline.setCheckState(QtCore.Qt.Unchecked)
 
         if obj.UseStartPoint:
             self.form.useStartPoint.setCheckState(QtCore.Qt.Checked)
@@ -290,6 +412,10 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         else:
             self.form.finishingProfile.setCheckState(QtCore.Qt.Unchecked)
 
+        # -- Cut mode, Waterline order and Advanced --
+        for name, prop in EXTRA_FIELDS:
+            self._writeWidget(obj, getattr(self.form, name), prop)
+
         # -- Update Visibility --
         self.updateVisibility()
 
@@ -310,8 +436,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         signals.append(self.form.boundaryAdjustment.editingFinished)
         signals.append(self.form.stockToLeave.editingFinished)
         signals.append(self.form.depthOffset.editingFinished)
-        signals.append(self.form.avoidLastX_Faces.editingFinished)
-        signals.append(self.form.avoidFacesOverlap.editingFinished)
+        signals.append(self.form.avoidGeometryOverlap.editingFinished)
         # -- Clearing Options --
         signals.append(self.form.stepOver.editingFinished)
         signals.append(self.form.profileEdges.currentIndexChanged)
@@ -322,16 +447,25 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         signals.append(self.form.keepToolDownThreshold.editingFinished)
         signals.append(self.form.helixMaxRampAngle.editingFinished)
         signals.append(self.form.helixMaxDiameter.editingFinished)
+        # -- Cut mode, Waterline order and Advanced --
+        for name, _prop in EXTRA_FIELDS:
+            widget = getattr(self.form, name)
+            if widget.inherits("QComboBox"):
+                signals.append(widget.currentIndexChanged)
+            elif widget.inherits("QCheckBox"):
+                signals.append(widget.toggled)
+            else:
+                signals.append(widget.editingFinished)
 
         if hasattr(self.form.useStartPoint, "checkStateChanged"):  # Qt version >= 6.7.0
             # -- Performance and Accuracy
             signals.append(self.form.adaptiveSampling.checkStateChanged)
             # -- Boundary Control --
+            signals.append(self.form.boundaryOutline.checkStateChanged)
             # -- Clearing Options --
             signals.append(self.form.cutPatternReversed.checkStateChanged)
             signals.append(self.form.clearPlanarOnly.checkStateChanged)
             signals.append(self.form.ignoreOuter.checkStateChanged)
-            signals.append(self.form.fillSelectedHoles.checkStateChanged)
             signals.append(self.form.useStartPoint.checkStateChanged)
             # -- Optimization --
             signals.append(self.form.keepToolDown.checkStateChanged)
@@ -344,11 +478,11 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
             # -- Performance and Accuracy
             signals.append(self.form.adaptiveSampling.stateChanged)
             # -- Boundary Control --
+            signals.append(self.form.boundaryOutline.stateChanged)
             # -- Clearing Options --
             signals.append(self.form.cutPatternReversed.stateChanged)
             signals.append(self.form.clearPlanarOnly.stateChanged)
             signals.append(self.form.ignoreOuter.stateChanged)
-            signals.append(self.form.fillSelectedHoles.stateChanged)
             signals.append(self.form.useStartPoint.stateChanged)
             # -- Optimization --
             signals.append(self.form.keepToolDown.stateChanged)
@@ -437,6 +571,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         self._updateClearingWidgets(strategy, cut_pattern, cut_pattern_zlevel)
         self._updateOptimizationWidgets(strategy)
         self._updateAdaptivePatternWidgets(strategy, cut_pattern_zlevel)
+        self._updateAdvancedWidgets(strategy)
 
     def _updateStrategyWidgets(self, strategy, cut_pattern, cut_pattern_zlevel):
         """Manages widgets in the 'Strategy' group."""
@@ -451,6 +586,10 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
 
         self.form.layerMode.setVisible(is_surface_scan)
         self.form.layerMode_label.setVisible(is_surface_scan)
+
+        is_waterline = strategy == "Waterline"
+        self.form.waterlineOrder.setVisible(is_waterline)
+        self.form.waterlineOrder_label.setVisible(is_waterline)
 
     def _updatePerformanceWidgets(self, strategy, sample_interval):
         """Manages widgets in the 'Performance and Accuracy' group."""
@@ -487,13 +626,41 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         is_waterline = strategy == "Waterline"
         is_zlevel = strategy == "ZLevelHybrid"
 
-        self.form.boundaryGroup.setVisible(not is_waterline)
+        is_surface_scan = strategy == "SurfaceScan"
+
+        # Waterline: Boundary adjustment, Depth offset and Avoid geometry overlap
+        # apply to its Base / Avoid boundary; Boundary box has no meaning there.
+        self.form.boundaryGroup.setVisible(True)
+        self.form.boundBoxSelect.setVisible(not is_waterline)
+        self.form.boundBoxSelect_label.setVisible(not is_waterline)
         self.form.stockToLeave.setVisible(is_zlevel)
         self.form.stockToLeave_label.setVisible(is_zlevel)
-        self.form.avoidLastX_Faces.setVisible(not is_zlevel)
-        self.form.avoidLastX_Faces_label.setVisible(not is_zlevel)
-        self.form.profileEdges.setVisible(not is_zlevel)
-        self.form.profileEdges_label.setVisible(not is_zlevel)
+        self.form.profileEdges.setVisible(is_surface_scan)
+        self.form.profileEdges_label.setVisible(is_surface_scan)
+        self.form.boundaryOutline.setVisible(is_surface_scan)
+        self._updateSelectionWidgets()
+
+    def _updateSelectionWidgets(self):
+        """
+        Greys out settings that need a selection: Avoid geometry overlap without
+        Avoid Geometry, Outline only without Base Geometry.
+        """
+        has_avoid = bool(getattr(self.obj, "AvoidGeometry", None))
+        self.form.avoidGeometryOverlap.setEnabled(has_avoid)
+        self.form.avoidGeometryOverlap_label.setEnabled(has_avoid)
+        self.form.boundaryOutline.setEnabled(bool(getattr(self.obj, "Base", None)))
+
+    def updateData(self, obj, prop):
+        """updateData(obj, prop) ... the Base / Avoid lists are edited on the Base Geometry page."""
+        if prop in ("Base", "AvoidGeometry"):
+            self._updateSelectionWidgets()
+        if hasattr(self, "boundaryPreview"):
+            self.boundaryPreview.updateData(obj, prop)
+
+    def cleanupPage(self, obj):
+        """cleanupPage(obj) ... the boundary preview goes with the panel."""
+        if hasattr(self, "boundaryPreview"):
+            self.boundaryPreview.cleanup()
 
     def _updateClearingWidgets(self, strategy, cut_pattern, cut_pattern_zlevel):
         """Manages widgets in the 'Clearing Options' group."""
@@ -517,12 +684,7 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         # Z-Level specific checkboxes
         self.form.clearPlanarOnly.setVisible(is_zlevel)
         self.form.ignoreOuter.setVisible(is_zlevel)
-        self.form.fillSelectedHoles.setVisible(is_zlevel)
         self.form.useStartPoint.setVisible(is_zlevel)
-
-        # Surface Scan specific checkboxes
-        self.form.avoidFacesOverlap.setVisible(is_surface_scan)
-        self.form.avoidFacesOverlap_label.setVisible(is_surface_scan)
 
     def _updateOptimizationWidgets(self, strategy):
         """Manages widgets in the 'Optimization' group."""
@@ -542,8 +704,50 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         self.form.cutPatternReversed.setEnabled(not is_adaptive_pattern)
         self.form.useStartPoint.setEnabled(not is_adaptive_pattern)
 
+    def _updateAdvancedWidgets(self, strategy):
+        """Manages the 'Advanced' section, with the same rules as the property editor."""
+        is_surface_scan = strategy == "SurfaceScan"
+        has_leads = is_surface_scan or strategy == "Waterline"
+        finishing = is_surface_scan and self.form.layerMode.currentData() == "Single-pass"
+
+        self.form.leadsGroup.setVisible(has_leads)
+        self.form.finishingGroup.setVisible(finishing)
+        self.form.feedGroup.setVisible(is_surface_scan)
+
+        leads_on = self.form.leadInOut.isChecked()
+        for name in ("leadFeed", "leadLiftDistance"):
+            getattr(self.form, name).setEnabled(leads_on)
+            getattr(self.form, name + "_label").setEnabled(leads_on)
+        # Finishing Passes: each switch's settings only while it is on
+        steep_on = self.form.finishSteepWalls.isChecked()
+        for name in ("steepMaxDraftAngle", "steepMinDraftAngle", "steepStepDown", "steepOrder"):
+            getattr(self.form, name).setVisible(steep_on)
+            getattr(self.form, name + "_label").setVisible(steep_on)
+        fillets_on = self.form.finishFillets.isChecked()
+        for name in ("filletMaxRadius", "filletStepOver", "filletEdgeTrim"):
+            getattr(self.form, name).setVisible(fillets_on)
+            getattr(self.form, name + "_label").setVisible(fillets_on)
+        self.form.filletIncludeConcave.setVisible(fillets_on)
+
+        # Nothing to show (Z-Level): no Advanced section at all
+        has_advanced = has_leads or finishing
+        is_open = self.form.advancedToggle.isChecked()
+        self.form.advancedToggle.setVisible(has_advanced)
+        self.form.advancedContent.setVisible(has_advanced and is_open)
+        self.form.advancedToggle.setArrowType(
+            QtCore.Qt.DownArrow if is_open else QtCore.Qt.RightArrow
+        )
+
+    def _onAdvancedToggled(self, is_open):
+        _camParams().SetBool(ADVANCED_PARAM, is_open)
+        self.updateVisibility()
+
     def registerSignalHandlers(self, obj):
         self.form.strategySelect.currentIndexChanged.connect(self.updateVisibility)
+        self.form.layerMode.currentIndexChanged.connect(self.updateVisibility)
+        self.form.advancedToggle.toggled.connect(self._onAdvancedToggled)
+        for name in ("leadInOut", "finishSteepWalls", "finishFillets"):
+            getattr(self.form, name).toggled.connect(self.updateVisibility)
         self.form.cutPattern.currentIndexChanged.connect(self.updateVisibility)
         self.form.cutPatternZLevel.currentIndexChanged.connect(self.updateVisibility)
         self.form.adaptivePatternAccuracy.currentIndexChanged.connect(self.updateVisibility)

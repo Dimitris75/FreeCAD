@@ -21,16 +21,16 @@
 
 """Shared utilities for 3D surface and waterline generators.
 
-Provides OCL cutter creation, STL mesh conversion, and travel optimization.
-These are pure functions with no FreeCAD document access — tool parameters
-and geometry are passed in by the operation wrapper.
+Provides OCL cutter creation and model preparation (mesh detection, vertical
+face filtering). Boundaries (where a strategy may cut) live in
+surface_boundary. These are pure functions with no FreeCAD document access —
+tool parameters and geometry are passed in by the operation wrapper.
 """
+
+import math
 
 import Path
 import Part
-import math
-import FreeCAD
-from Path.Tool.shape import ToolBitShape
 
 __title__ = "Surface Common Utilities"
 __author__ = "sliptonic (Brad Collette)"
@@ -51,7 +51,7 @@ else:
 _ocl = None
 
 
-def _get_ocl():
+def get_ocl():
     """Lazily import OCL, trying both package names."""
     global _ocl
     if _ocl is not None:
@@ -82,7 +82,9 @@ def _get_ocl():
 # Map of FreeCAD ToolBit shape types to OCL cutter factory names
 _TOOL_TYPE_MAP = {
     "endmill": "CylCutter",
+    "ballend": "BallCutter",
     "bullnose": "BullCutter",
+    "taperedballnose": "BallConeCutter",
     "drill": "ConeCutter",
     "engraver": "ConeCutter",
     "v_bit": "ConeCutter",
@@ -99,6 +101,8 @@ def make_ocl_cutter(
     edge_height=0.0,
     edge_angle=0.0,
     length_offset=0.0,
+    taper_angle=0.0,
+    taper_diameter=0.0,
 ):
     """Create an OCL cutter from tool parameters.
 
@@ -115,16 +119,16 @@ def make_ocl_cutter(
         edge_height: Cutting edge height in mm.
         edge_angle: Cutting edge full angle in degrees (for V-bits / drills).
         length_offset: Length offset in mm.
+        taper_angle: Included taper angle in degrees (tapered ball-nose).
+        taper_diameter: Diameter at the top of the taper (tapered ball-nose).
 
     Returns:
         An ``ocl`` cutter object, or *None* if the tool type is not
         supported.
     """
-    ocl = _get_ocl()
-    if ToolBitShape.is_ball_end(tool_type):
-        cutter_name = "BallCutter"
-    else:
-        cutter_name = _TOOL_TYPE_MAP.get(tool_type.lower())
+    ocl = get_ocl()
+    tool_type_lower = tool_type.lower()
+    cutter_name = _TOOL_TYPE_MAP.get(tool_type_lower)
 
     if cutter_name is None:
         Path.Log.error("Unsupported tool type '{}' for OCL cutter creation.".format(tool_type))
@@ -160,445 +164,32 @@ def make_ocl_cutter(
             minor_radius = 0.0
         return ocl.BullCutter(diameter, minor_radius, edge_height + length_offset)
 
+    elif cutter_name == "BallConeCutter":
+        # OCL BallConeCutter(ball diameter, top diameter, half angle in radians):
+        # the ball tip, then the taper up to its top diameter
+        if 0 < taper_angle < 180 and taper_diameter > diameter:
+            return ocl.BallConeCutter(diameter, taper_diameter, math.radians(taper_angle / 2.0))
+        Path.Log.warning(
+            "Tapered ball-nose without a valid taper angle and top diameter: "
+            "modelled as a plain ball end mill, its taper is not checked."
+        )
+        if edge_height <= 0:
+            edge_height = diameter / 2.0
+        return ocl.BallCutter(diameter, edge_height + length_offset)
+
     elif cutter_name == "ConeCutter":
-        if edge_angle <= 0:
-            Path.Log.error("ConeCutter requires a positive edge_angle, got {}".format(edge_angle))
+        if not 0 < edge_angle < 180:
+            Path.Log.error("ConeCutter requires an edge_angle between 0 and 180, got {}".format(edge_angle))
             return None
-        # OCL ConeCutter(diameter, half_angle, length)
-        return ocl.ConeCutter(diameter, edge_angle / 2.0, length_offset)
+        # OCL ConeCutter(diameter, half angle in radians, length above the cone)
+        return ocl.ConeCutter(diameter, math.radians(edge_angle / 2.0), length_offset)
 
     return None
 
 
-def make_safe_cutter(
-    tool_type,
-    diameter,
-    corner_radius=0.0,
-    flat_radius=0.0,
-    edge_height=0.0,
-    edge_angle=0.0,
-    length_offset=0.0,
-    buffer_pct=0.25,
-):
-    """Create an oversized OCL cutter for safe-travel-height checks.
-
-    Same interface as :func:`make_ocl_cutter` but inflates the diameter
-    by *buffer_pct* (default 25 %).
-    """
-    safe_diam = diameter * (1.0 + buffer_pct)
-    safe_flat = flat_radius * (1.0 + buffer_pct) if flat_radius > 0 else safe_diam * buffer_pct
-    return make_ocl_cutter(
-        tool_type,
-        safe_diam,
-        corner_radius=corner_radius,
-        flat_radius=safe_flat,
-        edge_height=edge_height,
-        edge_angle=edge_angle,
-        length_offset=length_offset,
-    )
-
-
 # ---------------------------------------------------------------------------
-# Boundary creation utilities
+# Mesh detection
 # ---------------------------------------------------------------------------
-
-
-def create_boundary_face(faces, offset=0.0, outline=True, compound=None, is_triangulated=False):
-    """
-    Creates a flat 2D boundary face from 3D faces using Path.Area's HLR
-    projection (Outline mode) as primary method, falling back to
-    TechDraw.findShapeOutline() if projection fails.
-
-    Path.Area with Outline=True uses OCC's HLRBRep_Algo to project the
-    3D shape silhouette onto the XY plane — more robust than TechDraw
-    for complex curved and spiral faces where findShapeOutline() struggles.
-
-    Args:
-        faces (list): Part.Face objects to build the boundary from. Also
-            used for mesh detection; pass the real list even when
-            `compound` is given too, so mesh detection isn't skipped.
-        offset (float): Offset to apply to the resulting boundary.
-        outline (bool): Default 'True'. Keep only the outer envelope. 'False'
-            preserves inner wires (holes), on a best-effort basis: the TechDraw
-            fallback and mesh models always return the outline only.
-        compound (Part.Shape, optional): A pre-built shape to use directly
-            instead of rebuilding one from `faces` — pass this when the
-            caller already has a cohesive shape (e.g. a fused multi-body
-            model) to avoid reconstructing it from scratch.
-        is_triangulated (bool): Pre-computed result of the mesh detection
-            for `faces`.
-
-    Returns:
-        Part.Shape: The 2D boundary face, or None on failure.
-    """
-    if not faces and not compound:
-        Path.Log.warning("No faces provided for boundary generation.")
-        return None
-
-    if faces and not compound:
-        compound = faces[0] if len(faces) == 1 else Part.makeCompound(faces)
-
-    if not is_triangulated:
-        result = _boundary_via_area(compound, offset, outline)
-        if result is not None:
-            return result
-
-    return _boundary_via_techdraw(compound, offset, outline)
-
-
-def _boundary_via_area(compound, offset, outline):
-    """
-    Primary boundary engine: Path.Area projection/offset.
-
-    Args:
-        compound (Part.Shape): Shape to project — already built by the
-            caller (create_boundary_face), not rebuilt here.
-        offset (float): Offset to apply to the resulting boundary.
-        outline (bool): Path.Area's Outline mode flag.
-
-    Returns:
-        Part.Shape: The resulting boundary, or None if Path.Area
-        produced an empty/null shape or raised an exception.
-    """
-    try:
-        wpc = Part.makeCircle(2)
-        area = Path.Area()
-        area.setPlane(wpc)
-        area.add(compound)
-        area.setParams(
-            Outline=outline,
-            Offset=offset,
-            Coplanar=0,  # CoplanarNone — don't restrict to coplanar
-            Fill=2,  # FillFace
-        )
-        result = area.getShape()
-
-        if not result or result.isNull():
-            Path.Log.debug(
-                f"Path.Area returned an empty shape (offset={offset}, outline={outline})."
-            )
-            return None
-        return result
-
-    except Exception as e:
-        Path.Log.debug(f"Path.Area projection failed: {e}")
-        return None
-
-
-def _boundary_via_techdraw(compound, offset, outline):
-    """
-    Secondary (fallback) boundary engine: TechDraw.findShapeOutline(),
-    followed by a second Path.Area pass purely to apply `offset`.
-
-    Note: findShapeOutline() only ever returns the outer envelope — unlike
-    _boundary_via_area(), it cannot preserve inner wires (holes) when
-    `outline` is False. If a caller needed holes preserved and lands
-    here, that guarantee is lost, and a warning is logged.
-
-    Args:
-        compound (Part.Shape): Shape to project — already built by the
-            caller (create_boundary_face), not rebuilt here.
-        offset (float): Offset to apply to the resulting boundary.
-        outline (bool): Path.Area's Outline mode flag.
-
-    Returns:
-        Part.Shape: The resulting boundary, or None on failure.
-    """
-    try:
-        import TechDraw
-
-        direction = FreeCAD.Vector(0, 0, 1)
-        outline_shape = TechDraw.findShapeOutline(compound, 1.0, direction)
-
-        if not outline_shape or outline_shape.isNull() or not outline_shape.Wires:
-            Path.Log.debug("TechDraw returned an empty outline.")
-            return None
-
-        boundary = Part.makeFace(outline_shape.Wires, "Part::FaceMakerBullseye")
-        if not boundary or boundary.isNull():
-            Path.Log.debug("Failed to create a face from the TechDraw outline wires.")
-            return None
-
-        boundary.translate(FreeCAD.Vector(0, 0, -boundary.BoundBox.ZMin))
-
-        offset_engine = Path.Area()
-        offset_engine.add(boundary)
-        offset_engine.setParams(Offset=offset)
-        result = offset_engine.getShape()
-
-        if not result or result.isNull():
-            Path.Log.debug(f"TechDraw offset produced an empty shape (offset={offset}).")
-            return None
-
-        if not outline:
-            Path.Log.warning(
-                "Inner holes cannot be preserved for this geometry; only the outer outline is used."
-            )
-
-        return result
-
-    except Exception as e:
-        Path.Log.debug(f"TechDraw fallback failed: {e}")
-        return None
-
-
-def generate_pattern_mask(
-    is_whole_model_job, bb_face, cutting_faces, avoid_boundary, tool_radius, boundary_adj, tolerance
-):
-    """
-    Generates a universal 2D boundary face, punching out
-    holes for any user-defined avoid_faces.
-
-    The process follows three main steps:
-    1.  It generates the main outer boundary from the 'cutting_faces', shrinking it
-        inwards by the tool radius to ensure the tool stays contained. Inner holes
-        of the selected faces are preserved and expanded outward by the tool
-        radius, so they don't need separate Avoid Faces.
-    2.  It takes the pre-built 'avoid_boundary' keep-out zones, which already
-        include the tool radius offset.
-    3.  It performs a boolean cut, subtracting the keep-out zones from the main
-        boundary to create the final, correctly-holed mask.
-
-    Args:
-        is_whole_model_job (bool): True if the job covers the whole model. The
-            main boundary is then taken from 'bb_face'.
-        bb_face (Part.Face): The whole-model boundary, already offset inward by
-            the tool radius and boundary adjustment. Used only when
-            is_whole_model_job is True.
-        cutting_faces (list): A list of Part.Face objects to derive the main boundary from.
-        avoid_boundary (Part.Shape, optional): Pre-built Avoid Faces "keep-out" boundary.
-        tool_radius (float): The radius of the active cutter.
-        boundary_adj (float): An explicit user-provided offset override.
-        tolerance (float): The deflection tolerance for discretizing curves smoothly.
-
-    Returns:
-        Part.Face: The final 2D clipping boundary. Returns None on failure.
-    """
-    if not cutting_faces:
-        Path.Log.warning("No faces available to build the boundary mask.")
-        return None
-
-    # Create the Main Outer Boundary
-    main_boundary = None
-    outer_offset = -tool_radius + boundary_adj
-
-    # Add a small buffer to avoid "path spikes" on vertical walls
-    epsilon = max(0.01, tolerance + 0.001)
-
-    if is_whole_model_job:
-        # Use the pre-built whole-model boundary (bb_face), already offset
-        # by boundary_adj - tool_radius when it was created
-        main_boundary = bb_face
-    else:
-        main_boundary = build_optimized_boundary(
-            [cutting_faces], outer_offset - epsilon, outline=False
-        )
-
-    if not main_boundary:
-        Path.Log.warning(
-            "Could not generate the boundary mask. The selected faces may be smaller than "
-            "the tool diameter or contain invalid geometry; check the Boundary Adjustment."
-        )
-        return None
-
-    # Punch the holes for the pre-built Avoid Faces keep-out zone, if any
-    if not avoid_boundary:
-        return main_boundary
-
-    try:
-        final_mask = main_boundary.cut(avoid_boundary)
-        if final_mask.isNull():
-            Path.Log.warning(
-                "Cutting the Avoid Faces from the boundary mask failed; they will be ignored."
-            )
-            return main_boundary
-        return final_mask
-    except Exception as e:
-        Path.Log.error(
-            f"Failed to cut the Avoid Faces from the boundary mask: {e}; they will be ignored."
-        )
-        return main_boundary
-
-
-def build_optimized_boundary(faces, offset, outline=True):
-    """
-    Acts as a middleman to optimize boundary creation.
-
-    Separates faces into connected groups and isolated faces. Each connected
-    group is processed as a single batch — faces that touch transitively are
-    guaranteed to be in the same batch, preventing TechDraw/ClipperLib
-    artifacts from disjoint geometry. Isolated faces are processed one by one.
-
-    Args:
-        faces (list): List of Part.Face objects or nested list of faces.
-        offset (float): Offset to apply to each boundary.
-        outline (bool): Default 'True'. Keep only the outer envelope of each
-            boundary. 'False' preserves inner wires (holes), on a best-effort
-            basis (see create_boundary_face).
-
-    Returns:
-        Part.Shape: The combined boundary shape, or None on failure.
-    """
-    if not faces:
-        return None
-
-    touching_groups, isolated_faces = _separate_touching_faces(faces)
-
-    Path.Log.debug(
-        f"build_optimized_boundary: {len(touching_groups)} touching group(s), "
-        f"{len(isolated_faces)} isolated face(s)."
-    )
-
-    generated_boundaries = []
-
-    # Process each connected group as a single batch
-    for group in touching_groups:
-        bnd = create_boundary_face(group, offset, outline)
-        if bnd and not bnd.isNull():
-            generated_boundaries.append(bnd)
-
-    # Process isolated faces one by one
-    for face in isolated_faces:
-        bnd = create_boundary_face([face], offset, outline)
-        if bnd and not bnd.isNull():
-            generated_boundaries.append(bnd)
-
-    if not generated_boundaries:
-        return None
-
-    if len(generated_boundaries) == 1:
-        return generated_boundaries[0]
-
-    try:
-        final_boundary = generated_boundaries[0].fuse(generated_boundaries[1:])
-        if hasattr(final_boundary, "removeSplitter"):
-            final_boundary = final_boundary.removeSplitter()
-        return final_boundary
-    except Exception as e:
-        Path.Log.warning(
-            f"build_optimized_boundary: Failed to fuse boundaries: {e}. "
-            "Returning first boundary only."
-        )
-        return generated_boundaries[0]
-
-
-def _separate_touching_faces(faces, tolerance=0.01):
-    """
-    Separates a list of faces into groups of touching faces and a list of
-    isolated faces, based on XY bounding box overlap and physical distance.
-
-    Uses a union-find (disjoint set) algorithm to correctly group transitively
-    connected faces — if A touches B and B touches C, all three end up in the
-    same group even if A and C don't directly touch.
-
-    The bb_overlap pre-check tests both X and Y independently and only rejects
-    when BOTH axes fail to overlap — a face touching only in Y is correctly
-    identified as overlapping.
-
-    Args:
-        faces (list): A list of Part.Face objects or nested list of faces.
-        tolerance (float): Maximum distance to be considered touching.
-
-    Returns:
-        tuple: (touching_groups, isolated_faces)
-            touching_groups (list of lists): Each inner list is a group of
-                mutually connected faces. Groups with a single face that
-                touches another group are included here.
-            isolated_faces (list): Faces that touch no other face.
-    """
-    if not faces:
-        return [], []
-
-    # Flatten input — handles both [Face, Face] and [[Face], [Face]]
-    flat_faces = []
-    for item in faces:
-        if isinstance(item, list):
-            flat_faces.extend(item)
-        else:
-            flat_faces.append(item)
-
-    if not flat_faces:
-        return [], []
-
-    n = len(flat_faces)
-
-    # XY-only bounding box overlap — Z deliberately excluded
-    def bb_overlap(bb1, bb2, tol):
-        if bb1.XMax < bb2.XMin - tol or bb1.XMin > bb2.XMax + tol:
-            return False
-        if bb1.YMax < bb2.YMin - tol or bb1.YMin > bb2.YMax + tol:
-            return False
-        return True  # Both axes overlap — faces may be touching
-
-    # Union-Find implementation for transitive grouping
-    parent = list(range(n))
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]  # Path compression
-            i = parent[i]
-        return i
-
-    def union(i, j):
-        ri, rj = find(i), find(j)
-        if ri != rj:
-            parent[ri] = rj
-
-    # Pre-compute bounding boxes once
-    bboxes = [f.BoundBox for f in flat_faces]
-
-    # Compare every pair — union touching faces into the same group
-    for i in range(n):
-        for j in range(i + 1, n):
-            if not bb_overlap(bboxes[i], bboxes[j], tolerance):
-                continue
-            try:
-                dist = flat_faces[i].distToShape(flat_faces[j])[0]
-                if dist <= tolerance:
-                    union(i, j)
-                    continue
-            except Exception as e:
-                Path.Log.debug(
-                    f"_separate_touching_faces: distToShape failed for " f"faces {i},{j}: {e}"
-                )
-            # Fallback: check if face centroids are within a larger
-            # proximity threshold based on average face diagonal.
-            try:
-                bb_i = bboxes[i]
-                bb_j = bboxes[j]
-                cx_i = (bb_i.XMin + bb_i.XMax) / 2
-                cy_i = (bb_i.YMin + bb_i.YMax) / 2
-                cx_j = (bb_j.XMin + bb_j.XMax) / 2
-                cy_j = (bb_j.YMin + bb_j.YMax) / 2
-                centroid_dist = math.hypot(cx_i - cx_j, cy_i - cy_j)
-                avg_diag = (
-                    math.hypot(bb_i.XLength, bb_i.YLength) + math.hypot(bb_j.XLength, bb_j.YLength)
-                ) / 2
-                if centroid_dist < avg_diag * 0.75:
-                    union(i, j)
-            except Exception as e:
-                Path.Log.debug(
-                    f"_separatecreate_boundary_face_touching_faces: centroid check failed for "
-                    f"faces {i},{j}: {e}"
-                )
-
-    # Collect groups by root
-    from collections import defaultdict
-
-    groups = defaultdict(list)
-    for i in range(n):
-        groups[find(i)].append(flat_faces[i])
-
-    touching_groups = []
-    isolated_faces = []
-
-    for group in groups.values():
-        if len(group) == 1:
-            isolated_faces.append(group[0])
-        else:
-            touching_groups.append(group)
-
-    return touching_groups, isolated_faces
 
 
 def _is_triangulated_mesh(faces, sample_size=75, threshold=0.50):
@@ -646,6 +237,10 @@ def _is_triangulated_mesh(faces, sample_size=75, threshold=0.50):
 # ---------------------------------------------------------------------------
 
 
+def _horizontal_part(v):
+    return (v.x * v.x + v.y * v.y) ** 0.5
+
+
 def _is_vertical(face, tolerance=0.0005):
     """True for a face with no XY footprint (a wall parallel to the tool axis).
 
@@ -666,9 +261,9 @@ def _is_vertical(face, tolerance=0.0005):
     if isinstance(surf, Part.Plane):
         return abs(surf.Axis.z) < tolerance
     if isinstance(surf, Part.Cylinder):
-        return math.hypot(*surf.Axis[0:2]) < tolerance
+        return _horizontal_part(surf.Axis) < tolerance
     if isinstance(surf, Part.SurfaceOfExtrusion):
-        return math.hypot(*surf.Direction[0:2]) < tolerance
+        return _horizontal_part(surf.Direction) < tolerance
     if isinstance(surf, (Part.BSplineSurface, Part.BezierSurface)):
         try:
             u1, u2, v1, v2 = face.ParameterRange
@@ -704,260 +299,63 @@ def _filter_vertical(model_faces, tolerance=0.0005):
 
 
 # ---------------------------------------------------------------------------
-# Avoid Faces Boundary creation
+# Contour ordering (Waterline and steep-wall passes)
 # ---------------------------------------------------------------------------
 
 
-def build_avoid_boundary(avoid_faces, avoid_overlap, tool_radius, tolerance, needs_safe_stl=False):
+def contour_record(pts, closed=None):
     """
-    Builds the 2D "keep-out" geometry for user-selected Avoid Faces.
+    (points, closed, (xmin, ymin, xmax, ymax)) for ordering.
 
-    Each raw face is first classified and, if needed, capped to a flat
-    shape suitable for boundary generation:
+    closed defaults to the first and last points being equal.
+    """
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    if closed is None:
+        closed = pts[0] == pts[-1]
+    return (pts, closed, (min(xs), min(ys), max(xs), max(ys)))
 
-        - Planar faces (flat or tilted, including ones with a genuine hole
-          such as an annular/donut selection) are used as-is.
-        - Non-planar faces (the cylindrical, conical, or otherwise curved
-          wall of a hole or pocket) are reduced to a flat cap at their
-          topmost rim, since a standard top-down projection would otherwise
-          distort a tilted or cylindrical wall into an ellipse.
-        - Any face that can't be resolved this way is grouped with the
-          others like it and processed together as a fallback, rather than
-          being left as raw, unprocessed geometry.
 
-    Two shapes are then built from those prepared faces, because the two
-    consumers need different geometry:
-        - avoid_boundary: Cuts a matching hole out of the machining area.
-          Offset by tool_radius - avoid_overlap plus a small buffer (epsilon)
-          to avoid path spikes on vertical walls.
-        - avoid_boundary_stl: Builds a collision-safety pillar around each
-          Avoid Face. The same footprint without tool_radius (the OCL cutter
-          already accounts for it): -avoid_overlap plus epsilon.
+def stack_by_wall(levels, side_tolerance):
+    """
+    Groups per-level contours into stacks, one per wall, top to bottom.
+
+    A contour continues the stack whose contour one level up has the most
+    similar bounding box: on a drafted wall the box shifts only by about the
+    step down times the draft, while another wall's box differs by much more.
+    All four box sides are compared, so a boss inside a pocket (nested
+    boxes) is not mistaken for the pocket wall. Each stack takes at most one
+    contour per level; a contour with no box within side_tolerance on every
+    side starts a new stack.
 
     Args:
-        avoid_faces (list): Raw Part.Face objects selected by the user as
-            Avoid Faces.
-        avoid_overlap (float): How far the tool may cut into the Avoid
-            Faces (0.0 when Avoid Faces Overlap is disabled).
-        tool_radius (float): The tool radius. Only the machining-area
-            boundary is expanded by it.
-        tolerance (float): The deflection tolerance for discretizing
-            curves smoothly.
-        needs_safe_stl (bool): Build the extra boundary for the Safe STL
-            pillar.
+        levels (list): Per level, top to bottom, a list of contour records.
+        side_tolerance (float): Largest shift of any box side between levels.
 
     Returns:
-        tuple: (avoid_boundary, avoid_boundary_stl)
-            avoid_boundary (Part.Shape | None): Boundary used to cut the
-                hole in the machining area, or None if avoid_faces is
-                empty or generation fails.
-            avoid_boundary_stl (Part.Shape | None): The same footprint
-                without the tool_radius offset, used for the Safe STL
-                pillar. None if needs_safe_stl is False or the boundary
-                collapsed.
+        list: Stacks, each a list of records in level order.
     """
-    if not avoid_faces:
-        return None, None
-
-    avoid_boundary_stl = None
-
-    prepared_faces, fallback_faces = _classify_and_cap_faces(avoid_faces)
-
-    if fallback_faces:
-        # Hole walls that couldn't be capped: keep the default outline=True so the
-        # hole interior is filled. Preserving inner wires would leave the hole open.
-        secondary = build_optimized_boundary(fallback_faces, 0.0)
-        if secondary is not None:
-            prepared_faces.append(secondary)
-        else:
-            Path.Log.warning(
-                f"Failed to build a fallback boundary for {len(fallback_faces)} unresolved "
-                "avoid face(s); they will not be avoided."
-            )
-
-    if not prepared_faces:
-        Path.Log.debug("build_avoid_boundary: Nothing left to build a boundary from.")
-        return None, None
-
-    # Small buffer to avoid "path spikes" on vertical walls
-    epsilon = max(0.01, tolerance + 0.001)
-    avoid_offset = tool_radius - avoid_overlap
-
-    avoid_boundary = build_optimized_boundary(
-        prepared_faces,
-        avoid_offset + epsilon,
-        outline=False,
-    )
-
-    if not avoid_boundary or avoid_boundary.isNull():
-        Path.Log.error(
-            "Could not build the boundary for the Avoid Faces; they will not be avoided. "
-            "Check the selected faces and the Avoid Faces Overlap value."
-        )
-        return None, None
-
-    if needs_safe_stl:
-        avoid_boundary_stl = build_optimized_boundary(
-            prepared_faces,
-            -avoid_overlap + epsilon,
-            outline=False,
-        )
-        if avoid_boundary_stl is not None and avoid_boundary_stl.isNull():
-            avoid_boundary_stl = None
-
-    return avoid_boundary, avoid_boundary_stl
-
-
-def _classify_and_cap_faces(raw_faces):
-    """
-    Sorts raw Avoid Faces into two buckets: faces already usable as-is,
-    and faces that need further, batched processing.
-
-    For each face:
-      - Faces with no edges are set aside for the fallback batch.
-      - Planar faces (flat or tilted, including ones with a genuine hole
-        such as an annular/donut selection) are used as-is.
-      - Non-planar faces (a cylindrical, conical, or otherwise curved
-        wall) are capped at their topmost rim. If that succeeds, the cap
-        is used; if not, the original face is set aside for the fallback
-        batch instead.
-
-    Args:
-        raw_faces (list): Raw Part.Face objects selected by the user.
-
-    Returns:
-        tuple: (prepared_faces, fallback) — prepared_faces is a list of
-        faces ready to use directly; fallback is a list of faces that
-        couldn't be individually resolved and need further processing.
-    """
-    prepared_faces = []
-    fallback_faces = []
-
-    for raw_face in raw_faces:
-        if not hasattr(raw_face, "Edges") or not raw_face.Edges:
-            fallback_faces.append(raw_face)
-            continue
-
-        # Skip if face is planar
-        try:
-            is_planar = isinstance(raw_face.Surface, Part.Plane)
-        except Exception:
-            is_planar = False
-
-        if is_planar:
-            prepared_faces.append(raw_face)
-            continue
-
-        # Non-Planar 3D Walls (Sloped, Tapered, Curved)
-        face_zmax = round(raw_face.BoundBox.ZMax, 4)
-
-        top_wire = _extract_top_rim_wire(raw_face)
-        if top_wire is None:
-            fallback_faces.append(raw_face)
-            continue
-
-        cap_face = flatten_wire_to_cap(top_wire, face_zmax, translate_to_zero=False)
-        if cap_face is not None:
-            prepared_faces.append(cap_face)
-        else:
-            fallback_faces.append(raw_face)
-
-    return prepared_faces, fallback_faces
-
-
-def _extract_top_rim_wire(face, tolerance=1e-3):
-    """
-    Extracts just the top rim of a non-planar 3D wall face (sloped,
-    tapered, or curved) as a single Part.Wire, skipping vertical seam
-    edges that run the full height of the wall.
-
-    Shared by _classify_and_cap_faces() here and surface_zlevel's
-    _cap_3d_wall() — both need to find "the top edge loop of an
-    arbitrary 3D wall" and previously duplicated this logic separately.
-
-    Returns:
-        Part.Wire or None: the top rim wire, or None if no top edges
-        were found or the wire couldn't be assembled.
-    """
-    face_zmax = round(face.BoundBox.ZMax, 4)
-    face_zmin = round(face.BoundBox.ZMin, 4)
-
-    top_edges = []
-    for edge in face.Edges:
-        # Skip "seam" edges that run vertically down the full wall height
-        is_seam = (round(edge.BoundBox.ZMin, 4) <= face_zmin + tolerance) and (
-            round(edge.BoundBox.ZMax, 4) >= face_zmax - tolerance
-        )
-        if is_seam:
-            continue
-        # Keep only the edges that form the upper rim
-        if round(edge.BoundBox.ZMax, 4) >= face_zmax - tolerance:
-            top_edges.append(edge)
-
-    if not top_edges:
-        return None
-
-    try:
-        sorted_edges = Part.__sortEdges__(top_edges)
-        return Part.Wire(sorted_edges)
-    except Exception as e:
-        Path.Log.debug(f"_extract_top_rim_wire: Failed to assemble top rim wire: {e}")
-        return None
-
-
-def flatten_wire_to_cap(wire, cap_z, discretize_distance=0.1, translate_to_zero=False):
-    """
-    Discretizes a wire, flattens all edges onto cap_z, and returns a
-    closed Part.Face. Safely handles curved 3D edges (e.g. the rim of
-    an angled hole) by crushing them to a flat 2D polygon rather than
-    attempting an exact projection, which can crash OpenCASCADE for
-    some inputs.
-
-    Shared by _classify_and_cap_faces() here and surface_zlevel's
-    _cap_3d_wall()/_cap_flat_face_holes() — all three previously
-    duplicated this flatten-and-rebuild logic separately, with subtly
-    different edge-case handling between copies.
-
-    Args:
-        wire (Part.Wire): the (possibly 3D/curved) wire to flatten.
-        cap_z (float): the Z height to flatten edges onto.
-        discretize_distance (float): point spacing used to discretize
-            curved edges before flattening.
-        translate_to_zero (bool): if True, translates the resulting
-            face so its ZMin is 0 (for use as a Z=0 mask); if False,
-            leaves it at cap_z.
-
-    Returns:
-        Part.Face or None: the flattened cap face, or None on failure.
-    """
-    flat_edges = []
-    for edge in wire.Edges:
-        try:
-            points = edge.discretize(Distance=discretize_distance)
-            flat_pts = [FreeCAD.Vector(p.x, p.y, cap_z) for p in points]
-            flat_edge = Part.makePolygon(flat_pts)
-            flat_edges.extend(flat_edge.Edges)
-        except Exception as e:
-            # A single bad edge shouldn't sink the whole cap — skip it
-            # and keep going with the rest.
-            Path.Log.debug(f"flatten_wire_to_cap: Edge flatten failed, skipping: {e}")
-            continue
-
-    if not flat_edges:
-        return None
-
-    try:
-        sorted_edges = Part.__sortEdges__(flat_edges)
-        flat_wire = Part.Wire(sorted_edges)
-        cap_face = Part.Face(flat_wire)
-
-        if not cap_face.isValid() or cap_face.isNull():
-            return None
-
-        if translate_to_zero:
-            cap_face.translate(FreeCAD.Vector(0, 0, -cap_face.BoundBox.ZMin))
-
-        return cap_face
-    except Exception as e:
-        Path.Log.debug(f"flatten_wire_to_cap: Failed to build cap face: {e}")
-        return None
+    stacks = []  # [records, index of the last level]
+    for index, records in enumerate(levels):
+        open_stacks = [st for st in stacks if st[1] == index - 1]
+        candidates = []
+        for ci, record in enumerate(records):
+            bb = record[2]
+            for si, stack in enumerate(open_stacks):
+                last = stack[0][-1][2]
+                shift = max(abs(bb[k] - last[k]) for k in range(4))
+                if shift <= side_tolerance:
+                    candidates.append((shift, ci, si))
+        candidates.sort()
+        taken_c, taken_s = set(), set()
+        for _shift, ci, si in candidates:
+            if ci in taken_c or si in taken_s:
+                continue
+            taken_c.add(ci)
+            taken_s.add(si)
+            open_stacks[si][0].append(records[ci])
+            open_stacks[si][1] = index
+        for ci, record in enumerate(records):
+            if ci not in taken_c:
+                stacks.append([[record], index])
+    return [st[0] for st in stacks]

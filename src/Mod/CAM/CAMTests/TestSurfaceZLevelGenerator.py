@@ -176,18 +176,6 @@ class TestSurfaceZLevel(PathTestUtils.PathTestBase):
         plan_snap = _generate_sampling_plan(15.0, 5.0, 0.001, critical_heights, 8, tool_3d)
         self.assertGreater(len(plan_snap), 8, "Snap logic should have added an extra sample point")
 
-    def test11_lollipop_samples_like_ballend(self):
-        """A lollipop (no CornerRadius) samples exactly as a ball end of its diameter."""
-        from Path.Base.Generator.surface_zlevel import _generate_sampling_plan
-
-        ballend = self._get_mock_tool_params("ballend", radius=5.0, corner_rad=5.0)
-        lollipop = {"radius": 5.0, "c_rad": 0.0, "profile": "lollipop", "is_threeD": True}
-        for heights in (set(), {17.0}):
-            self.assertEqual(
-                _generate_sampling_plan(15.0, 5.0, 0.001, heights, 8, lollipop),
-                _generate_sampling_plan(15.0, 5.0, 0.001, heights, 8, ballend),
-            )
-
     # -- Stack and G-code Generation (Integration Tests) --
 
     def test20_stack_generation(self):
@@ -306,7 +294,7 @@ class TestSurfaceZLevel(PathTestUtils.PathTestBase):
         - Two entries in the result: one fused compound at Z=10, one at Z=5.
         - Result sorted descending by Z.
         """
-        from Path.Base.Generator.surface_zlevel import _fuse_coplanar_masks
+        from Path.Base.Generator.surface_boundary import _fuse_coplanar_masks
 
         # Build three simple flat faces
         def _make_square_face(x, y, size, z):
@@ -348,7 +336,7 @@ class TestSurfaceZLevel(PathTestUtils.PathTestBase):
         - mask_face is a valid non-null Part.Face at Z=0.
         - mask_face.BoundBox.ZMin == 0 (correctly translated to Z=0).
         """
-        from Path.Base.Generator.surface_zlevel import fill_selected
+        from Path.Base.Generator.surface_boundary import fill_selected
 
         _, hole_a_face, _ = self.setUp_fill_model()
         self.assertIsNotNone(hole_a_face, "Could not find hole A wall face in test model")
@@ -356,14 +344,14 @@ class TestSurfaceZLevel(PathTestUtils.PathTestBase):
         # Mock base_property: list of (obj, ["FaceN"]) tuples
         # fill_selected calls _get_selected_faces which expects this format.
         # We bypass the FreeCAD object lookup by patching _get_selected_faces.
-        from Path.Base.Generator import surface_zlevel
+        from Path.Base.Generator import surface_boundary
 
-        original = surface_zlevel._get_selected_faces
+        original = surface_boundary._get_selected_faces
         try:
-            surface_zlevel._get_selected_faces = lambda _: [hole_a_face]
+            surface_boundary._get_selected_faces = lambda _: [hole_a_face]
             result = fill_selected([])
         finally:
-            surface_zlevel._get_selected_faces = original
+            surface_boundary._get_selected_faces = original
 
         self.assertEqual(len(result), 1, "Should produce exactly one mask")
         max_z, mask_face = result[0]
@@ -388,20 +376,20 @@ class TestSurfaceZLevel(PathTestUtils.PathTestBase):
         - max_z == 10.0.
         - The fused mask has a larger area than either individual cap.
         """
-        from Path.Base.Generator.surface_zlevel import fill_selected
-        from Path.Base.Generator import surface_zlevel
+        from Path.Base.Generator.surface_boundary import fill_selected
+        from Path.Base.Generator import surface_boundary
 
         _, hole_a_face, hole_b_face = self.setUp_fill_model()
         self.assertIsNotNone(hole_a_face)
         self.assertIsNotNone(hole_b_face)
 
         # Both holes happen to share a top Z for this test
-        original = surface_zlevel._get_selected_faces
+        original = surface_boundary._get_selected_faces
         try:
-            surface_zlevel._get_selected_faces = lambda _: [hole_a_face, hole_b_face]
+            surface_boundary._get_selected_faces = lambda _: [hole_a_face, hole_b_face]
             result = fill_selected([])
         finally:
-            surface_zlevel._get_selected_faces = original
+            surface_boundary._get_selected_faces = original
 
         # Both faces have the same ZMax — so we expect one fused entrie
         # (only co-planar masks fuse). Validate we got one valid result.
@@ -532,179 +520,38 @@ class TestSurfaceZLevel(PathTestUtils.PathTestBase):
             "Stack should contain at least one floor-type layer",
         )
 
-    # -- Adaptive2d stock outline tests --
-
-    @staticmethod
-    def _rect_face(xmin, ymin, xmax, ymax):
-        return Part.Face(
-            Part.makePolygon(
-                [
-                    FreeCAD.Vector(xmin, ymin, 0),
-                    FreeCAD.Vector(xmax, ymin, 0),
-                    FreeCAD.Vector(xmax, ymax, 0),
-                    FreeCAD.Vector(xmin, ymax, 0),
-                    FreeCAD.Vector(xmin, ymin, 0),
-                ]
-            )
-        )
-
-    def test50_validate_stock_outline_accepts_real_outline(self):
+    def test45_fill_selected_mirrored_holes_face_up(self):
         """
-        Tests validate_stock_outline() with the outline that PlanarSurface builds.
+        Caps over mirrored holes face up like the others.
 
         INPUT:
-        - Function: validate_stock_outline()
-        - Input data: A 70x70 stock, its outline shrunk by 0.02 mm, and a 50x50
-          model inside the stock. A second call has no model bounding box.
+        - Function: fill_selected()
+        - A plate with two r4 holes: one cut directly, one its mirror image
+          (as a PartDesign Mirrored makes), so its rim runs the other way.
+          Both hole walls selected.
 
         EXPECTED OUTPUT:
-        - Both calls return (True, "").
+        - Every cap face's normal points up (+Z); a reversed cap shades from
+          behind in the preview and can upset Path.Area when fused.
         """
-        from Path.Base.Generator.surface_zlevel import validate_stock_outline
+        from Path.Base.Generator import surface_boundary
 
-        stock_bb = FreeCAD.BoundBox(-10, -10, 0, 60, 60, 20)
-        model_bb = FreeCAD.BoundBox(0, 0, 0, 50, 50, 20)
-        outline = self._rect_face(-9.98, -9.98, 59.98, 59.98)
+        V = FreeCAD.Vector
+        hole = Part.makeCylinder(4, 10, V(-20, 0, 0))
+        plate = Part.makeBox(80, 40, 10, V(-40, -20, 0))
+        plate = plate.cut(hole).cut(hole.mirror(V(0, 0, 0), V(1, 0, 0))).removeSplitter()
+        walls = [f for f in plate.Faces if f.Surface.TypeId == "Part::GeomCylinder"]
+        self.assertEqual(len(walls), 2)
 
-        self.assertEqual(validate_stock_outline(outline, stock_bb, model_bb), (True, ""))
-        self.assertEqual(validate_stock_outline(outline, stock_bb, None), (True, ""))
+        original = surface_boundary._get_selected_faces
+        try:
+            surface_boundary._get_selected_faces = lambda _: walls
+            result = surface_boundary.fill_selected([])
+        finally:
+            surface_boundary._get_selected_faces = original
 
-    def test51_validate_stock_outline_rejects_empty_outline(self):
-        """
-        Tests validate_stock_outline() with no usable outline.
-
-        INPUT:
-        - Function: validate_stock_outline()
-        - Input data: None, a null shape, and a wire that has no face.
-
-        EXPECTED OUTPUT:
-        - Each call returns False and a reason.
-        """
-        from Path.Base.Generator.surface_zlevel import validate_stock_outline
-
-        stock_bb = FreeCAD.BoundBox(-10, -10, 0, 60, 60, 20)
-        wire = self._rect_face(-10, -10, 60, 60).OuterWire
-
-        for outline in (None, Part.Shape(), wire):
-            valid, reason = validate_stock_outline(outline, stock_bb, None)
-            self.assertFalse(valid)
-            self.assertTrue(reason)
-
-    def test52_validate_stock_outline_rejects_wrong_extent(self):
-        """
-        Tests that an outline which does not span the stock is rejected.
-
-        INPUT:
-        - Function: validate_stock_outline()
-        - Input data: A 70x70 stock. One outline is the 50x50 machining
-          boundary, one outline is the stock moved 5 mm along X, and one
-          outline is smaller than the stock by less than the tolerance.
-
-        EXPECTED OUTPUT:
-        - The first two outlines are rejected: Adaptive2d would use the
-          material outside them as air.
-        - The third outline is accepted.
-        """
-        from Path.Base.Generator.surface_zlevel import validate_stock_outline
-
-        stock_bb = FreeCAD.BoundBox(-10, -10, 0, 60, 60, 20)
-
-        too_small = self._rect_face(0, 0, 50, 50)
-        moved = self._rect_face(-5, -10, 65, 60)
-        self.assertFalse(validate_stock_outline(too_small, stock_bb, None)[0])
-        self.assertFalse(validate_stock_outline(moved, stock_bb, None)[0])
-
-        within_tol = self._rect_face(-9.6, -9.6, 59.6, 59.6)
-        self.assertTrue(validate_stock_outline(within_tol, stock_bb, None)[0])
-
-    def test53_validate_stock_outline_rejects_model_outside_stock(self):
-        """
-        Tests that the outline must enclose the model.
-
-        INPUT:
-        - Function: validate_stock_outline()
-        - Input data: A 70x70 stock with a correct outline. One model extends
-          5 mm outside the stock on each side in turn. One model extends
-          outside by less than the tolerance.
-
-        EXPECTED OUTPUT:
-        - Each model that extends 5 mm outside is rejected.
-        - The model inside the tolerance is accepted.
-        """
-        from Path.Base.Generator.surface_zlevel import validate_stock_outline
-
-        stock_bb = FreeCAD.BoundBox(-10, -10, 0, 60, 60, 20)
-        outline = self._rect_face(-9.98, -9.98, 59.98, 59.98)
-
-        outside = (
-            FreeCAD.BoundBox(-15, 0, 0, 50, 50, 20),
-            FreeCAD.BoundBox(0, 0, 0, 65, 50, 20),
-            FreeCAD.BoundBox(0, -15, 0, 50, 50, 20),
-            FreeCAD.BoundBox(0, 0, 0, 50, 65, 20),
-        )
-        for model_bb in outside:
-            valid, reason = validate_stock_outline(outline, stock_bb, model_bb)
-            self.assertFalse(valid, f"Model {model_bb} must be rejected")
-            self.assertTrue(reason)
-
-        flush = FreeCAD.BoundBox(-10.3, -10.3, 0, 60.3, 60.3, 20)
-        self.assertTrue(validate_stock_outline(outline, stock_bb, flush)[0])
-
-    def test54_resolve_adaptive_stock_uses_stock_outline(self):
-        """
-        Tests that the real stock outline goes to Adaptive2d unchanged.
-
-        INPUT:
-        - Function: _resolve_adaptive_stock()
-        - Input data: A stock outline, a smaller machining boundary, and
-          adaptive parameters with force_insideout=False.
-
-        EXPECTED OUTPUT:
-        - The stock outline is returned, not the machining boundary.
-        - The offset is 0.0.
-        - The parameters are returned as they were given.
-        """
-        from Path.Base.Generator.surface_zlevel import _resolve_adaptive_stock
-
-        stock_face = self._rect_face(-10, -10, 60, 60)
-        params = {"force_insideout": False, "finishing_profile": True}
-
-        a2d_stock, offset, out_params = _resolve_adaptive_stock(
-            stock_face, self.border_face, 2.5, params
-        )
-
-        self.assertTrue(a2d_stock.isSame(stock_face))
-        self.assertEqual(offset, 0.0)
-        self.assertIs(out_params, params)
-        self.assertFalse(out_params["force_insideout"])
-
-    def test55_resolve_adaptive_stock_falls_back_to_inside_out(self):
-        """
-        Tests the fallback when there is no stock outline.
-
-        INPUT:
-        - Function: _resolve_adaptive_stock()
-        - Input data: stock_face=None and a null shape, a machining boundary,
-          tool radius 2.5, and adaptive parameters with force_insideout=False.
-
-        EXPECTED OUTPUT:
-        - The machining boundary is returned with the offset radius - 0.01.
-        - The returned parameters have force_insideout=True, so Adaptive2d
-          does not enter from outside the boundary.
-        - The other parameters are kept.
-        - The dictionary of the caller is not changed.
-        """
-        from Path.Base.Generator.surface_zlevel import _resolve_adaptive_stock
-
-        for missing in (None, Part.Shape()):
-            params = {"force_insideout": False, "finishing_profile": True}
-
-            a2d_stock, offset, out_params = _resolve_adaptive_stock(
-                missing, self.border_face, 2.5, params
-            )
-
-            self.assertTrue(a2d_stock.isSame(self.border_face))
-            self.assertAlmostEqual(offset, 2.49)
-            self.assertTrue(out_params["force_insideout"])
-            self.assertTrue(out_params["finishing_profile"])
-            self.assertFalse(params["force_insideout"], "Caller's dict must not be modified")
+        faces = [face for _, mask in result for face in mask.Faces]
+        self.assertEqual(len(faces), 2)
+        for face in faces:
+            u0, u1, v0, v1 = face.ParameterRange
+            self.assertGreater(face.normalAt((u0 + u1) / 2, (v0 + v1) / 2).z, 0, face.CenterOfMass)
